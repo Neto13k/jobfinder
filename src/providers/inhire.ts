@@ -1,4 +1,5 @@
 import type { Job, WorkplaceType } from "../types/job.js";
+import { htmlToText } from "./html-to-text.js";
 
 /** Origem das vagas. */
 const SOURCE = "inhire";
@@ -65,6 +66,45 @@ export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
 }
 
 /**
+ * Completa uma vaga da listagem com os dados do detalhe da InHire.
+ *
+ * Devolve uma cópia da vaga recebida (a original não é alterada): a listagem
+ * pública omite descrição, contrato e data de publicação, que vêm do detalhe.
+ * A modalidade normalizada e a localização traduzida também são resolvidas
+ * aqui, reaproveitando o que a listagem já trazia quando o detalhe não informa.
+ *
+ * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
+ * @param job Vaga vinda da listagem.
+ * @throws {Error} Se a resposta HTTP do detalhe não for 200.
+ */
+export async function fetchInHireJobDetail(
+  tenant: string,
+  job: Job,
+): Promise<Job> {
+  const detail = await fetchInHireJson<InHireJobDetail>(
+    tenant,
+    `/${encodeURIComponent(job.id)}`,
+  );
+
+  const contractTypes = pickContractTypes(detail.contractType);
+  // O detalhe tem precedência; sem ele, mantém-se o que a listagem informou.
+  const workplaceType = toWorkplaceType(detail.workplaceType) ?? job.workplaceType;
+  const location = localizeCountry(
+    detail.location?.trim() ? detail.location : job.location,
+  );
+
+  return {
+    ...job,
+    description: buildDescription(contractTypes, detail.description),
+    contractTypes,
+    publishedAt: validPublishedAt(detail.publishedAt) ?? job.publishedAt,
+    workplaceType,
+    remote: workplaceType === "remote",
+    location,
+  };
+}
+
+/**
  * Consulta um caminho do endpoint público da InHire e devolve o JSON convertido.
  *
  * Centraliza cabeçalho, timeout e tratamento de erro: a listagem usa o caminho
@@ -128,6 +168,72 @@ function toWorkplaceType(value: string | undefined): WorkplaceType | undefined {
   }
 
   return WORKPLACE_TYPES[normalized] ?? "unknown";
+}
+
+/**
+ * Mantém apenas os tipos de contrato que são texto não vazio.
+ *
+ * Sem itens válidos, devolve `undefined` para não gravar uma lista vazia.
+ */
+function pickContractTypes(values: string[] | undefined): string[] | undefined {
+  const picked = (values ?? []).filter(
+    (value) => typeof value === "string" && value.trim() !== "",
+  );
+
+  return picked.length > 0 ? picked : undefined;
+}
+
+/**
+ * Monta a descrição a partir do contrato e do texto da vaga.
+ *
+ * A linha de contratação identifica a origem do dado ("InHire") e o texto da
+ * descrição é convertido de HTML. As partes são separadas por uma linha em
+ * branco; sem contrato e sem descrição, o resultado é string vazia.
+ */
+function buildDescription(
+  contractTypes: string[] | undefined,
+  description: string | undefined,
+): string {
+  const parts: string[] = [];
+
+  if (contractTypes) {
+    parts.push(`Tipo de contratação (InHire): ${contractTypes.join(", ")}`);
+  }
+
+  const text = description ? htmlToText(description) : "";
+
+  if (text !== "") {
+    parts.push(text);
+  }
+
+  return parts.join("\n\n");
+}
+
+/** Mantém a data apenas quando é texto com `Date.parse` válido. */
+function validPublishedAt(value: string | undefined): string | undefined {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value))
+    ? value
+    : undefined;
+}
+
+/**
+ * Troca o código de país final "BR" por "Brasil" em uma localização.
+ *
+ * Só o último elemento (após a última vírgula, sem espaços nas pontas) é
+ * considerado, e apenas quando é exatamente "BR"; outros códigos (SG, US, PT,
+ * MX) permanecem como estão. Vale para "BR" sozinho e para "São Paulo, SP, BR".
+ */
+function localizeCountry(location: string): string {
+  const separatorIndex = location.lastIndexOf(",");
+  const country = location.slice(separatorIndex + 1).trim();
+
+  if (country !== "BR") {
+    return location;
+  }
+
+  const head = separatorIndex === -1 ? "" : `${location.slice(0, separatorIndex)}, `;
+
+  return `${head}Brasil`;
 }
 
 /**
