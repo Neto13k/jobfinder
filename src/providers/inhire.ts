@@ -1,4 +1,4 @@
-import type { Job } from "../types/job.js";
+import type { Job, WorkplaceType } from "../types/job.js";
 
 /** Origem das vagas. */
 const SOURCE = "inhire";
@@ -49,18 +49,21 @@ export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
   // sem o fallback, um `.filter` em `undefined` estouraria com um TypeError.
   const jobsPage = data.jobsPage ?? [];
 
-  return jobsPage
-    .filter(isPublished)
-    .map((job) => ({
+  return jobsPage.filter(isPublished).map((job) => {
+    const workplaceType = toWorkplaceType(job.workplaceType);
+
+    return {
       id: job.jobId,
       title: job.displayName,
       company: tenant,
       location: job.location ?? "",
-      remote: isRemote(job),
+      remote: workplaceType === "remote",
       description: "",
       url: `https://${tenant}.inhire.app/vagas/${encodeURIComponent(job.jobId)}`,
       source: SOURCE,
-    }));
+      workplaceType,
+    };
+  });
 }
 
 /**
@@ -74,9 +77,33 @@ function isPublished(job: InHireJobSummary): boolean {
   return job.status === undefined || job.status === "published";
 }
 
-/** Remoto somente quando o tipo de trabalho declarado é "Remote". */
-function isRemote(job: InHireJobSummary): boolean {
-  return job.workplaceType?.toLowerCase() === "remote";
+/** Modalidades da InHire reconhecidas, chaveadas já normalizadas (sem hífen). */
+const WORKPLACE_TYPES: Record<string, WorkplaceType> = {
+  remote: "remote",
+  hybrid: "hybrid",
+  onsite: "onsite",
+};
+
+/**
+ * Normaliza o tipo de trabalho textual da InHire para {@link WorkplaceType}.
+ *
+ * Ausente ou vazio vira `undefined` (a fonte não informou o dado). Os valores
+ * reconhecidos são comparados ignorando maiúsculas, acentos e hífen; qualquer
+ * outro valor não vazio indica falha de inferência e vira `"unknown"`.
+ */
+function toWorkplaceType(value: string | undefined): WorkplaceType | undefined {
+  const normalized = value
+    ?.normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/-/g, "")
+    .trim()
+    .toLowerCase();
+
+  if (!normalized) {
+    return undefined;
+  }
+
+  return WORKPLACE_TYPES[normalized] ?? "unknown";
 }
 
 /**
