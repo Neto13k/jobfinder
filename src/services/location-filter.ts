@@ -144,16 +144,22 @@ export function classifyJobModality(input: {
 }
 
 /**
- * Combina o sinal estruturado de remoto (`Job.remote`) com os sinais textuais.
+ * Combina os sinais estruturados (`Job.remote` e `Job.workplaceType`) com os
+ * sinais textuais.
  *
- * `Job.remote === true` é um sinal estruturado confiável (providers que expõem
- * a modalidade, como Greenhouse, Lever e Ashby). `Job.remote === false` NÃO
- * confirma presencial: apenas indica "remoto não confirmado". Sinais
- * estruturados e textuais contraditórios resultam em "unknown".
+ * Há dois sinais estruturados confiáveis: `Job.remote === true` confirma remoto
+ * e `Job.workplaceType === "hybrid"` ou `"onsite"` confirma presencial. Por ora
+ * só a InHire preenche `workplaceType`, então esse sinal é inerte para os demais
+ * providers. `Job.remote === false` NÃO confirma presencial: apenas indica
+ * "remoto não confirmado". Sinais estruturados e textuais contraditórios
+ * resultam em "unknown".
  */
 function resolveModality(job: Job): JobModality {
-  const { remote: textualRemote, onsite } = detectTextualSignals(job);
+  const { remote: textualRemote, onsite: textualOnsite } = detectTextualSignals(job);
   const remote = textualRemote || job.remote === true;
+  // Híbrido e presencial explícitos da fonte somam-se aos sinais do texto.
+  const onsite =
+    textualOnsite || job.workplaceType === "hybrid" || job.workplaceType === "onsite";
 
   if (remote && onsite) {
     return "unknown";
