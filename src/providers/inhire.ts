@@ -18,6 +18,15 @@ interface InHireJobSummary {
   location?: string;
 }
 
+/** Detalhe de uma vaga da InHire (apenas campos usados). */
+interface InHireJobDetail {
+  description?: string;
+  contractType?: string[];
+  publishedAt?: string;
+  workplaceType?: string;
+  location?: string;
+}
+
 /** Resposta da listagem de vagas da InHire. */
 interface InHireJobsPageResponse {
   jobsPage?: InHireJobSummary[];
@@ -33,18 +42,7 @@ interface InHireJobsPageResponse {
  * @throws {Error} Se a resposta HTTP não for 200.
  */
 export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
-  const response = await fetch(API_BASE_URL, {
-    headers: { "X-Tenant": tenant },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-
-  if (response.status !== 200) {
-    throw new Error(
-      `Falha ao consultar a InHire (tenant "${tenant}"): ${response.status} ${response.statusText}${await describeFailure(response)}`,
-    );
-  }
-
-  const data = (await response.json()) as InHireJobsPageResponse;
+  const data = await fetchInHireJson<InHireJobsPageResponse>(tenant, "");
   // `jobsPage` pode vir ausente (não apenas vazio) para tenants sem vagas;
   // sem o fallback, um `.filter` em `undefined` estouraria com um TypeError.
   const jobsPage = data.jobsPage ?? [];
@@ -64,6 +62,32 @@ export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
       workplaceType,
     };
   });
+}
+
+/**
+ * Consulta um caminho do endpoint público da InHire e devolve o JSON convertido.
+ *
+ * Centraliza cabeçalho, timeout e tratamento de erro: a listagem usa o caminho
+ * vazio e o detalhe usa `/${encodeURIComponent(jobId)}`. Quem chama informa, via
+ * parâmetro de tipo, o formato de JSON esperado.
+ *
+ * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
+ * @param path Caminho anexado a `API_BASE_URL` (vazio para a listagem).
+ * @throws {Error} Se a resposta HTTP não for 200.
+ */
+async function fetchInHireJson<T>(tenant: string, path: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers: { "X-Tenant": tenant },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+
+  if (response.status !== 200) {
+    throw new Error(
+      `Falha ao consultar a InHire (tenant "${tenant}"): ${response.status} ${response.statusText}${await describeFailure(response)}`,
+    );
+  }
+
+  return (await response.json()) as T;
 }
 
 /**
