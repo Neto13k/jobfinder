@@ -4,6 +4,7 @@ import { fetchGreenhouseJobs } from "./providers/greenhouse.js";
 import { fetchLeverJobs } from "./providers/lever.js";
 import { fetchLinkedInJobs } from "./providers/linkedin.js";
 import { fetchIndeedJobs } from "./providers/indeed.js";
+import { fetchInHireJobs } from "./providers/inhire.js";
 import { analyzeJob, type JobAnalysis } from "./services/ai-analyzer.js";
 import {
   getAnalyzedJob,
@@ -119,6 +120,24 @@ function logIndeedBatch(batch: IndeedBatch): void {
 }
 
 /**
+ * Decide se o detalhe de uma vaga da InHire merece ser buscado.
+ *
+ * Reaproveita os mesmos filtros do pipeline (cargo, senioridade e localização),
+ * aplicados à vaga individual: só as aprovadas por todos seguem para o detalhe.
+ * O critério apenas rejeita vagas; as aprovadas nunca chegam sem descrição,
+ * porque o provider só as devolve depois de buscar o detalhe.
+ */
+function shouldFetchInHireDetail(job: Job): boolean {
+  const single = [job];
+
+  return (
+    filterDeveloperJobs(single).length > 0 &&
+    filterBySeniority(single).length > 0 &&
+    filterByLocation(single).length > 0
+  );
+}
+
+/**
  * Coleta as vagas de uma fonte, isolando a falha para não derrubar as demais.
  */
 async function fetchJobsFromSource(source: JobSource): Promise<Job[]> {
@@ -142,6 +161,9 @@ async function fetchJobsFromSource(source: JobSource): Promise<Job[]> {
         break;
       case "indeed":
         jobs = await fetchIndeedJobs(source);
+        break;
+      case "inhire":
+        jobs = await fetchInHireJobs(source.identifier, shouldFetchInHireDetail);
         break;
     }
 
