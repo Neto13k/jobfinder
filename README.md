@@ -26,7 +26,7 @@ O JobFinder é um projeto em **Node.js e TypeScript** que reúne vagas de quadro
 
 ## Funcionalidades incluídas
 
-- Coleta de vagas nos job boards públicos **Greenhouse**, **Lever** e **Ashby**, por empresa configurada.
+- Coleta de vagas nos job boards públicos **Greenhouse**, **Lever**, **Ashby** e **InHire**, por empresa configurada.
 - Coleta de vagas no **LinkedIn Jobs** e no **Indeed Jobs**, por termo de busca (júnior e estágio), com rotação de lotes por hora UTC.
 - Normalização de vagas para um modelo comum e deduplicação por origem e identificador (`source:id`).
 - Filtros de cargo (desenvolvimento), senioridade (exclui sênior/pleno/lead), localização e **contratação** (CLT ou estágio; PJ não é apresentado como aprovado).
@@ -44,7 +44,7 @@ O JobFinder **não** envia currículos, não se candidata a vagas e não confirm
 ## Tecnologias
 
 - Node.js, TypeScript e módulos ESM/NodeNext
-- APIs públicas de vagas da Greenhouse, Lever e Ashby
+- APIs públicas de vagas da Greenhouse, Lever, Ashby e InHire
 - **`ts-jobspy@3.0.1`** para a coleta de vagas do LinkedIn Jobs e do Indeed Jobs
 - **`patch-package`** para o suporte a `geoId` nas pesquisas locais do LinkedIn
 - Google Gemini (`@google/genai`)
@@ -109,6 +109,18 @@ As pesquisas do LinkedIn e do Indeed são configuradas em `src/config/linkedin-s
 - **Descrição completa:** o provider do LinkedIn busca a descrição completa de cada vaga (`fetchDescription: true`), necessária à análise da IA.
 - **Modalidade:** a modalidade é inferida dos sinais do próprio anúncio (título, localização e descrição), considerando termos em português, e não apenas o filtro de busca.
 - **Falhas isoladas:** o desfecho de cada coleta (`ok`, `empty`, `partial`, `error`) é tratado explicitamente. Em `error`, a fonte falha isoladamente; em `partial`, as vagas já coletadas são preservadas e a interrupção é registrada. A falha de um provider não interrompe a execução.
+
+## Coleta de vagas (páginas de carreira da InHire)
+
+A InHire é integrada como uma fonte baseada em quadro: cada empresa tem uma página de carreira pública, identificada por um **tenant** enviado no cabeçalho `X-Tenant`. O provider fica em `src/providers/inhire.ts` e a lista de empresas em `src/config/job-sources.ts`.
+
+- **Endpoints usados:** a listagem é `GET https://api.inhire.app/job-posts/public/pages` (com `X-Tenant`) e devolve os resumos em `jobsPage`, sem descrição e sem data; o detalhe é `GET https://api.inhire.app/job-posts/public/pages/{jobId}` (com `X-Tenant`) e traz a descrição em HTML, os tipos de contrato, a data de publicação, a modalidade e a localização.
+- **Cabeçalho `X-Tenant`:** identifica a empresa. Um tenant inexistente responde HTTP 404 com `Tenant not found`; a falha é registrada e **não interrompe** as demais fontes.
+- **Sem descoberta automática de tenants:** não há endpoint documentado para listar tenants, então cada empresa é cadastrada explicitamente e validada antes de entrar. Os 22 tenants validados neste projeto são: `celcoin`, `cappta`, `contabilizei`, `jump`, `avenue`, `eveo`, `v360`, `programmers`, `bionexo`, `netrin`, `neoway`, `olist`, `premiersoft`, `radix`, `audaces`, `cielo`, `alelo`, `pravaler`, `alice`, `queropassagem`, `fiap` e `livup`.
+- **Detalhe só para vagas aprovadas:** o detalhe custa uma requisição por vaga, então só é buscado para as vagas que passam pelo critério do pipeline (cargo, senioridade e localização), aplicado sobre o resumo da listagem. As reprovadas são descartadas sem requisição extra; as aprovadas só seguem ao pipeline depois de completadas, nunca sem o detalhe.
+- **Limites e ritmo:** no máximo **4 requisições em paralelo no total**, com **200 ms** entre inícios; em HTTP 429, respeita o `Retry-After` (teto de 30 segundos) e tenta uma vez de novo.
+- **Log por tenant:** além do log padrão (`inhire (tenant): N vagas coletadas`), o provider emite uma linha de resumo por tenant com vagas listadas, descartadas pelo critério, detalhes obtidos e falhas de detalhe, sem expor descrições nem dados sensíveis.
+- **Limitações conhecidas:** nenhuma paginação foi observada na listagem; o vocabulário de contrato é livre (ex.: "PJ", "Menor aprendiz") e é mantido como texto bruto; nas vagas remotas a localização vem apenas com o país (`BR`), e o código final `BR` é exibido como "Brasil" (outros países permanecem como vierem).
 
 ## Persistência no PostgreSQL
 
@@ -279,7 +291,7 @@ Para ativar o agendamento, defina `JOBFINDER_AUTOMATION_ENABLED=true`. Para ativ
 ## Fluxo de processamento
 
 ```text
-Fontes (Greenhouse, Lever, Ashby, LinkedIn Jobs, Indeed Jobs)
+Fontes (Greenhouse, Lever, Ashby, InHire, LinkedIn Jobs, Indeed Jobs)
                   |
                   v
    Coleta: boards em paralelo + lotes rotativos em sequência
@@ -335,6 +347,7 @@ As empresas/boards utilizados são definidos em `src/config/job-sources.ts`, e a
 | Greenhouse | `stripe` |
 | Lever | `Flex` |
 | Ashby | `Ashby` |
+| InHire | 22 tenants (ver *Coleta de vagas (páginas de carreira da InHire)*) |
 | LinkedIn Jobs | 100 pesquisas (20 locais em Maceió/AL + 80 remotas no Brasil) |
 | Indeed Jobs | 100 pesquisas (20 locais em Maceió/AL + 80 remotas no Brasil) |
 
@@ -378,6 +391,8 @@ jobfinder/
 │   │   ├── greenhouse.ts
 │   │   ├── lever.ts
 │   │   ├── ashby.ts
+│   │   ├── inhire.ts                  # InHire via API pública (X-Tenant)
+│   │   ├── html-to-text.ts            # Conversão de HTML em texto (InHire)
 │   │   ├── linkedin.ts                # LinkedIn Jobs via ts-jobspy
 │   │   └── indeed.ts                  # Indeed Jobs via ts-jobspy
 │   ├── services/
@@ -422,7 +437,7 @@ jobfinder/
 - **Dependência de scraping:** a coleta das vagas do LinkedIn e do Indeed depende da `ts-jobspy@3.0.1` e do patch local (`geoId`); mudanças nas plataformas ou atualizações da biblioteca podem exigir ajustes. A versão fica fixada exatamente para preservar a compatibilidade do patch.
 - **Filtros heurísticos:** podem aceitar vagas para revisão ou priorizar incorretamente regiões ambíguas; `remote: true` não significa disponibilidade no Brasil.
 - **Uma mensagem por execução:** oportunidades aprovadas adicionais ficam pendentes para execuções seguintes.
-- **Falhas parciais:** falhas individuais de **provider** (Greenhouse, Lever, Ashby, LinkedIn Jobs ou Indeed Jobs) são registradas e **isoladas** — a execução continua com as fontes que responderem, sem interromper o fluxo por causa de uma delas, mas essa falha **não** gera, por si só, código de saída diferente de zero. Já falhas de **banco**, **Gemini** ou **Telegram** interrompem a execução e são sinalizadas com código de saída diferente de zero.
+- **Falhas parciais:** falhas individuais de **provider** (Greenhouse, Lever, Ashby, InHire, LinkedIn Jobs ou Indeed Jobs) são registradas e **isoladas** — a execução continua com as fontes que responderem, sem interromper o fluxo por causa de uma delas, mas essa falha **não** gera, por si só, código de saída diferente de zero. Já falhas de **banco**, **Gemini** ou **Telegram** interrompem a execução e são sinalizadas com código de saída diferente de zero.
 
 ## Roadmap
 
@@ -443,6 +458,7 @@ O JobFinder permanece **exclusivamente backend** — sem interface de frontend �
 - [Greenhouse Job Board API](https://developers.greenhouse.io/job-board.html)
 - [Lever Postings API](https://github.com/lever/postings-api)
 - [Ashby Public Job Posting API](https://developers.ashbyhq.com/docs/public-job-posting-api)
+- [InHire Career Page API](https://docs.inhire.com.br/guides/)
 - [ts-jobspy](https://github.com/speedyapply/ts-jobspy)
 - [patch-package](https://github.com/ds300/patch-package)
 - [Gemini API](https://ai.google.dev/gemini-api/docs)
