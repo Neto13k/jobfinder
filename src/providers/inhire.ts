@@ -10,11 +10,11 @@ const API_BASE_URL = "https://api.inhire.app/job-posts/public/pages";
 /** Tempo máximo de espera pela resposta da InHire (ms). */
 const REQUEST_TIMEOUT_MS = 10_000;
 
-/** Nº de detalhes buscados em paralelo por tenant. */
-const DETAIL_CONCURRENCY = 4;
+/** Máximo de requisições simultâneas à InHire em todo o módulo (listagem e detalhe). */
+const MAX_CONCURRENT_REQUESTS = 4;
 
-/** Intervalo mínimo entre requisições de detalhe, para respeitar o limite (ms). */
-const DETAIL_PACING_MS = 200;
+/** Intervalo mínimo entre inícios de requisições à InHire em todo o módulo (ms). */
+const REQUEST_PACING_MS = 200;
 
 /** Espera padrão em um 429 sem cabeçalho `Retry-After` (segundos). */
 const RETRY_AFTER_FALLBACK_SECONDS = 5;
@@ -31,13 +31,19 @@ interface InHireJobSummary {
   location?: string;
 }
 
-/** Detalhe de uma vaga da InHire (apenas campos usados). */
+/**
+ * Detalhe de uma vaga da InHire (apenas campos usados).
+ *
+ * Os campos com vocabulário livre ficam como `unknown` de propósito: a API
+ * pode mandar outro tipo (ex.: `contractType` como texto em vez de lista) e a
+ * validação acontece na hora do uso, sem `any` e sem lançar exceção.
+ */
 interface InHireJobDetail {
-  description?: string;
-  contractType?: string[];
+  description?: unknown;
+  contractType?: unknown;
   publishedAt?: string;
-  workplaceType?: string;
-  location?: string;
+  workplaceType?: unknown;
+  location?: unknown;
 }
 
 /** Resposta da listagem de vagas da InHire. */
@@ -105,6 +111,12 @@ export async function listInHireJobs(tenant: string): Promise<Job[]> {
  * detalhadas. As vagas rejeitadas são descartadas: não seguem ao pipeline nem
  * como vaga sem descrição.
  *
+ * Emite uma linha de resumo por tenant com os números da coleta (listadas,
+ * descartadas pelo critério, detalhes obtidos e falhas de detalhe), sem expor
+ * descrições nem quaisquer dados sensíveis. As requisições concorrem pelo
+ * portão global do módulo, então tenants coletados em paralelo não somam
+ * paralelismo nem ritmo além do limite.
+ *
  * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
  * @param shouldFetchDetail Decide, por vaga da listagem, se o detalhe deve ser
  *   buscado. Quando omitido, todas as vagas são detalhadas.
@@ -118,12 +130,20 @@ export async function fetchInHireJobs(
   const approved = shouldFetchDetail
     ? listed.filter((job) => shouldFetchDetail(job))
     : listed;
+  const discarded = listed.length - approved.length;
 
-  const detailed = await mapWithLimit(approved, (job) =>
-    fetchInHireJobDetailSafely(tenant, job),
+  const detailed = await Promise.all(
+    approved.map((job) => fetchInHireJobDetailSafely(tenant, job)),
   );
 
-  return detailed.filter((job): job is Job => job !== null);
+  const jobs = detailed.filter((job): job is Job => job !== null);
+  const detailFailures = detailed.length - jobs.length;
+
+  console.log(
+    `InHire (${tenant}): ${listed.length} listadas | ${discarded} descartadas pelo critério | ${jobs.length} detalhes obtidos | ${detailFailures} falhas de detalhe`,
+  );
+
+  return jobs;
 }
 
 /**
@@ -149,9 +169,17 @@ export async function fetchInHireJobDetail(
 
   const contractTypes = pickContractTypes(detail.contractType);
   // O detalhe tem precedência; sem ele, mantém-se o que a listagem informou.
-  const workplaceType = toWorkplaceType(detail.workplaceType) ?? job.workplaceType;
+  // Se o detalhe traz um valor não reconhecido (normalizaria para "unknown"),
+  // a listagem não deve ser sobrescrita por uma inferência pior.
+  const detailWorkplaceType = toWorkplaceType(detail.workplaceType);
+  const workplaceType =
+    detailWorkplaceType === undefined || detailWorkplaceType === "unknown"
+      ? job.workplaceType
+      : detailWorkplaceType;
   const location = localizeCountry(
-    detail.location?.trim() ? detail.location : job.location,
+    typeof detail.location === "string" && detail.location.trim() !== ""
+      ? detail.location
+      : job.location,
   );
 
   return {
@@ -168,29 +196,32 @@ export async function fetchInHireJobDetail(
 /**
  * Consulta um caminho do endpoint público da InHire e devolve o JSON convertido.
  *
- * Centraliza cabeçalho, timeout e tratamento de erro: a listagem usa o caminho
- * vazio e o detalhe usa `/${encodeURIComponent(jobId)}`. Quem chama informa, via
- * parâmetro de tipo, o formato de JSON esperado.
+ * Centraliza cabeçalho, timeout, tratamento de erro e o portão global de
+ * requisições: a listagem usa o caminho vazio e o detalhe usa
+ * `/${encodeURIComponent(jobId)}`, e ambos passam por {@link withRequestSlot}.
+ * Quem chama informa, via parâmetro de tipo, o formato de JSON esperado.
  *
  * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
  * @param path Caminho anexado a `API_BASE_URL` (vazio para a listagem).
  * @throws {Error} Se a resposta HTTP não for 200.
  */
 async function fetchInHireJson<T>(tenant: string, path: string): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { "X-Tenant": tenant },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  return withRequestSlot(async () => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      headers: { "X-Tenant": tenant },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+    if (response.status !== 200) {
+      throw new InHireHttpError(
+        `Falha ao consultar a InHire (tenant "${tenant}"): ${response.status} ${response.statusText}${await describeFailure(response)}`,
+        response.status,
+        parseRetryAfter(response),
+      );
+    }
+
+    return (await response.json()) as T;
   });
-
-  if (response.status !== 200) {
-    throw new InHireHttpError(
-      `Falha ao consultar a InHire (tenant "${tenant}"): ${response.status} ${response.statusText}${await describeFailure(response)}`,
-      response.status,
-      parseRetryAfter(response),
-    );
-  }
-
-  return (await response.json()) as T;
 }
 
 /**
@@ -243,46 +274,69 @@ function reportDetailFailure(tenant: string, job: Job, error: unknown): null {
 }
 
 /**
- * Executa `worker` para cada item com paralelismo e ritmo limitados.
+ * Portão global de requisições à InHire.
  *
- * No máximo {@link DETAIL_CONCURRENCY} tarefas rodam ao mesmo tempo e o início
- * de cada uma respeita um intervalo mínimo de {@link DETAIL_PACING_MS} desde a
- * anterior. A pausa é intencional: a documentação cita 20 req/s para acesso
- * autenticado, valor que não é garantido para o endpoint público.
+ * Como o `index.ts` coleta os tenants em paralelo, um limite por chamada não
+ * bastaria: `active` e `nextAllowedAt` no escopo do módulo fazem TODAS as
+ * requisições da InHire (listagem e detalhe, de qualquer tenant) dividirem o
+ * mesmo teto de simultaneidade e o mesmo ritmo de início.
  */
-async function mapWithLimit<T, R>(
-  items: readonly T[],
-  worker: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  let nextAllowedAt = 0;
+const requestGate = {
+  active: 0,
+  nextAllowedAt: 0,
+  waiters: [] as Array<() => void>,
+};
 
-  async function run(): Promise<void> {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
+/**
+ * Executa `task` sob o portão global.
+ *
+ * No máximo {@link MAX_CONCURRENT_REQUESTS} tarefas rodam ao mesmo tempo e o
+ * início de cada uma respeita um intervalo mínimo de {@link REQUEST_PACING_MS}
+ * desde a anterior. A pausa é intencional: a documentação cita 20 req/s para
+ * acesso autenticado, valor que não é garantido para o endpoint público.
+ */
+async function withRequestSlot<T>(task: () => Promise<T>): Promise<T> {
+  await acquireRequestSlot();
 
-      const now = Date.now();
-      const waitMs = Math.max(0, nextAllowedAt - now);
-      nextAllowedAt = Math.max(nextAllowedAt, now) + DETAIL_PACING_MS;
+  try {
+    await waitForPacing();
+    return await task();
+  } finally {
+    releaseRequestSlot();
+  }
+}
 
-      if (waitMs > 0) {
-        await sleep(waitMs);
-      }
-
-      results[index] = await worker(items[index]);
-    }
+/** Aguarda uma vaga no portão global, entrando na fila quando o teto é atingido. */
+function acquireRequestSlot(): Promise<void> {
+  if (requestGate.active < MAX_CONCURRENT_REQUESTS) {
+    requestGate.active += 1;
+    return Promise.resolve();
   }
 
-  const runners = Array.from(
-    { length: Math.min(DETAIL_CONCURRENCY, items.length) },
-    () => run(),
-  );
+  return new Promise((resolve) => {
+    requestGate.waiters.push(() => {
+      requestGate.active += 1;
+      resolve();
+    });
+  });
+}
 
-  await Promise.all(runners);
+/** Libera a vaga e passa a vez ao próximo da fila, se houver. */
+function releaseRequestSlot(): void {
+  requestGate.active -= 1;
+  requestGate.waiters.shift()?.();
+}
 
-  return results;
+/** Respeita o intervalo mínimo entre inícios, reservando o próximo horário. */
+async function waitForPacing(): Promise<void> {
+  const now = Date.now();
+  const waitMs = Math.max(0, requestGate.nextAllowedAt - now);
+  requestGate.nextAllowedAt =
+    Math.max(requestGate.nextAllowedAt, now) + REQUEST_PACING_MS;
+
+  if (waitMs > 0) {
+    await sleep(waitMs);
+  }
 }
 
 /** Aguarda `ms` milissegundos. */
@@ -317,9 +371,13 @@ const WORKPLACE_TYPES: Record<string, WorkplaceType> = {
  * reconhecidos são comparados ignorando maiúsculas, acentos e hífen; qualquer
  * outro valor não vazio indica falha de inferência e vira `"unknown"`.
  */
-function toWorkplaceType(value: string | undefined): WorkplaceType | undefined {
+function toWorkplaceType(value: unknown): WorkplaceType | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
   const normalized = value
-    ?.normalize("NFD")
+    .normalize("NFD")
     .replace(/\p{M}/gu, "")
     .replace(/-/g, "")
     .trim()
@@ -333,13 +391,26 @@ function toWorkplaceType(value: string | undefined): WorkplaceType | undefined {
 }
 
 /**
- * Mantém apenas os tipos de contrato que são texto não vazio.
+ * Normaliza os tipos de contrato informados pela InHire.
  *
- * Sem itens válidos, devolve `undefined` para não gravar uma lista vazia.
+ * Aceita `unknown` porque a API usa vocabulário livre: uma lista é filtrada
+ * para manter apenas textos não vazios e um texto não vazio vira uma lista de
+ * um item (ex.: "PJ" vira ["PJ"]). Outros tipos são ignorados sem lançar erro,
+ * e sem itens válidos o resultado é `undefined`, para não gravar lista vazia.
  */
-function pickContractTypes(values: string[] | undefined): string[] | undefined {
-  const picked = (values ?? []).filter(
-    (value) => typeof value === "string" && value.trim() !== "",
+function pickContractTypes(value: unknown): string[] | undefined {
+  if (typeof value === "string") {
+    const text = value.trim();
+
+    return text !== "" ? [text] : undefined;
+  }
+
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  const picked = value.filter(
+    (item) => typeof item === "string" && item.trim() !== "",
   );
 
   return picked.length > 0 ? picked : undefined;
@@ -350,11 +421,12 @@ function pickContractTypes(values: string[] | undefined): string[] | undefined {
  *
  * A linha de contratação identifica a origem do dado ("InHire") e o texto da
  * descrição é convertido de HTML. As partes são separadas por uma linha em
- * branco; sem contrato e sem descrição, o resultado é string vazia.
+ * branco; sem contrato e sem descrição, o resultado é string vazia. A descrição
+ * chega como `unknown`: só texto é convertido, qualquer outro tipo é ignorado.
  */
 function buildDescription(
   contractTypes: string[] | undefined,
-  description: string | undefined,
+  description: unknown,
 ): string {
   const parts: string[] = [];
 
@@ -362,7 +434,7 @@ function buildDescription(
     parts.push(`Tipo de contratação (InHire): ${contractTypes.join(", ")}`);
   }
 
-  const text = description ? htmlToText(description) : "";
+  const text = typeof description === "string" ? htmlToText(description) : "";
 
   if (text !== "") {
     parts.push(text);
