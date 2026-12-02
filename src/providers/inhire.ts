@@ -10,6 +10,18 @@ const API_BASE_URL = "https://api.inhire.app/job-posts/public/pages";
 /** Tempo máximo de espera pela resposta da InHire (ms). */
 const REQUEST_TIMEOUT_MS = 10_000;
 
+/** Nº de detalhes buscados em paralelo por tenant. */
+const DETAIL_CONCURRENCY = 4;
+
+/** Intervalo mínimo entre requisições de detalhe, para respeitar o limite (ms). */
+const DETAIL_PACING_MS = 200;
+
+/** Espera padrão em um 429 sem cabeçalho `Retry-After` (segundos). */
+const RETRY_AFTER_FALLBACK_SECONDS = 5;
+
+/** Teto de espera em um 429, mesmo com `Retry-After` maior (segundos). */
+const MAX_RETRY_AFTER_SECONDS = 30;
+
 /** Vaga como retornada na listagem da InHire (apenas campos usados). */
 interface InHireJobSummary {
   jobId: string;
@@ -34,15 +46,33 @@ interface InHireJobsPageResponse {
 }
 
 /**
- * Busca as vagas publicadas de um tenant da InHire e as normaliza para {@link Job}.
+ * Erro de resposta HTTP da InHire.
  *
- * A listagem pública não traz descrição nem data de publicação, então esses
- * campos não são preenchidos.
+ * Preserva o `status` para permitir tratativas específicas (como nova tentativa
+ * em 429) e o `retryAfter` do cabeçalho `Retry-After`, em segundos.
+ */
+class InHireHttpError extends Error {
+  readonly status: number;
+  readonly retryAfter: number | null;
+
+  constructor(message: string, status: number, retryAfter: number | null) {
+    super(message);
+    this.name = "InHireHttpError";
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * Lista as vagas publicadas de um tenant da InHire, sem o detalhe.
+ *
+ * A listagem pública não traz descrição, contrato nem data de publicação; esses
+ * campos vêm apenas de {@link fetchInHireJobDetail}.
  *
  * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
  * @throws {Error} Se a resposta HTTP não for 200.
  */
-export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
+export async function listInHireJobs(tenant: string): Promise<Job[]> {
   const data = await fetchInHireJson<InHireJobsPageResponse>(tenant, "");
   // `jobsPage` pode vir ausente (não apenas vazio) para tenants sem vagas;
   // sem o fallback, um `.filter` em `undefined` estouraria com um TypeError.
@@ -63,6 +93,37 @@ export async function fetchInHireJobs(tenant: string): Promise<Job[]> {
       workplaceType,
     };
   });
+}
+
+/**
+ * Coleta as vagas de um tenant da InHire, completando as aprovadas com o detalhe.
+ *
+ * A listagem vem sem descrição, contrato e data; o detalhe os fornece. O
+ * critério `shouldFetchDetail` decide quais vagas merecem essa requisição extra
+ * e é aplicado sobre a vaga da listagem (título e modalidade já bastam para os
+ * filtros de cargo, senioridade e localização). Sem o critério, todas são
+ * detalhadas. As vagas rejeitadas são descartadas: não seguem ao pipeline nem
+ * como vaga sem descrição.
+ *
+ * @param tenant Identificador do tenant, enviado no cabeçalho `X-Tenant`.
+ * @param shouldFetchDetail Decide, por vaga da listagem, se o detalhe deve ser
+ *   buscado. Quando omitido, todas as vagas são detalhadas.
+ * @throws {Error} Se a listagem falhar.
+ */
+export async function fetchInHireJobs(
+  tenant: string,
+  shouldFetchDetail?: (job: Job) => boolean,
+): Promise<Job[]> {
+  const listed = await listInHireJobs(tenant);
+  const approved = shouldFetchDetail
+    ? listed.filter((job) => shouldFetchDetail(job))
+    : listed;
+
+  const detailed = await mapWithLimit(approved, (job) =>
+    fetchInHireJobDetailSafely(tenant, job),
+  );
+
+  return detailed.filter((job): job is Job => job !== null);
 }
 
 /**
@@ -122,12 +183,113 @@ async function fetchInHireJson<T>(tenant: string, path: string): Promise<T> {
   });
 
   if (response.status !== 200) {
-    throw new Error(
+    throw new InHireHttpError(
       `Falha ao consultar a InHire (tenant "${tenant}"): ${response.status} ${response.statusText}${await describeFailure(response)}`,
+      response.status,
+      parseRetryAfter(response),
     );
   }
 
   return (await response.json()) as T;
+}
+
+/**
+ * Busca o detalhe de uma vaga, isolando a falha por vaga.
+ *
+ * Em um 429, respeita o `Retry-After` e tenta uma única vez de novo; se falhar
+ * outra vez (ou por qualquer outro motivo), registra no log e devolve `null`,
+ * para não perder as demais vagas do tenant.
+ */
+async function fetchInHireJobDetailSafely(
+  tenant: string,
+  job: Job,
+): Promise<Job | null> {
+  try {
+    return await fetchInHireJobDetail(tenant, job);
+  } catch (error) {
+    if (!isRateLimited(error)) {
+      return reportDetailFailure(tenant, job, error);
+    }
+
+    try {
+      await sleep(retryDelayMs(error.retryAfter));
+      return await fetchInHireJobDetail(tenant, job);
+    } catch (retryError) {
+      return reportDetailFailure(tenant, job, retryError);
+    }
+  }
+}
+
+/** Um 429 sinaliza limite de requisições e permite uma nova tentativa. */
+function isRateLimited(error: unknown): error is InHireHttpError {
+  return error instanceof InHireHttpError && error.status === 429;
+}
+
+/** Espera antes da nova tentativa: o `Retry-After`, limitado por um teto (ms). */
+function retryDelayMs(retryAfter: number | null): number {
+  const seconds = retryAfter ?? RETRY_AFTER_FALLBACK_SECONDS;
+  return Math.min(seconds * 1000, MAX_RETRY_AFTER_SECONDS * 1000);
+}
+
+/** Registra a falha do detalhe e descarta apenas aquela vaga. */
+function reportDetailFailure(tenant: string, job: Job, error: unknown): null {
+  const message = error instanceof Error ? error.message : String(error);
+
+  console.warn(
+    `InHire: falha ao buscar o detalhe da vaga ${job.id} em "${tenant}": ${message}`,
+  );
+
+  return null;
+}
+
+/**
+ * Executa `worker` para cada item com paralelismo e ritmo limitados.
+ *
+ * No máximo {@link DETAIL_CONCURRENCY} tarefas rodam ao mesmo tempo e o início
+ * de cada uma respeita um intervalo mínimo de {@link DETAIL_PACING_MS} desde a
+ * anterior. A pausa é intencional: a documentação cita 20 req/s para acesso
+ * autenticado, valor que não é garantido para o endpoint público.
+ */
+async function mapWithLimit<T, R>(
+  items: readonly T[],
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  let nextAllowedAt = 0;
+
+  async function run(): Promise<void> {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+
+      const now = Date.now();
+      const waitMs = Math.max(0, nextAllowedAt - now);
+      nextAllowedAt = Math.max(nextAllowedAt, now) + DETAIL_PACING_MS;
+
+      if (waitMs > 0) {
+        await sleep(waitMs);
+      }
+
+      results[index] = await worker(items[index]);
+    }
+  }
+
+  const runners = Array.from(
+    { length: Math.min(DETAIL_CONCURRENCY, items.length) },
+    () => run(),
+  );
+
+  await Promise.all(runners);
+
+  return results;
+}
+
+/** Aguarda `ms` milissegundos. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 /**
@@ -251,4 +413,22 @@ async function describeFailure(response: Response): Promise<string> {
   } catch {
     return `, ${label}`;
   }
+}
+
+/**
+ * Lê o cabeçalho `Retry-After` (segundos) da resposta.
+ *
+ * Devolve `null` quando o cabeçalho está ausente ou não é um número de segundos
+ * válido; nesse caso a nova tentativa usa a espera padrão.
+ */
+function parseRetryAfter(response: Response): number | null {
+  const header = response.headers.get("retry-after");
+
+  if (!header) {
+    return null;
+  }
+
+  const seconds = Number(header.trim());
+
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
 }
